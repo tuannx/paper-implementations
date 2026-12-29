@@ -1,0 +1,21 @@
+PACA paired audit -- 10000 paired records
+
+Layer 1-3 rates (paper recommendation: report separately, never merged):
+  acceptance       : 35.0% -> 55.0%  (delta +20.0 pp, 3500 -> 5500 of 10000)
+  correctness      : 50.0% -> 39.11%  (delta -10.89 pp, 5000 -> 3911 of 10000)
+  joint success    : 20.0% -> 29.11%  (delta +9.11 pp, 2000 -> 2911 of 10000)
+  accepted errors  : 15.0% -> 25.89%  (delta +10.89 pp, 1500 -> 2589 of 10000)
+
+Paired transitions -- correctness:
+  correct   -> correct  : 3000 (30.0%)
+  correct   -> incorrect: 2000 (20.0%)
+  incorrect -> correct  : 911 (9.11%)
+  incorrect -> incorrect: 4089 (40.89%)
+
+Paired transitions -- acceptance:
+  accepted -> accepted: 3500 (35.0%)
+  accepted -> rejected: 0 (0.0%)
+  rejected -> accepted: 2000 (20.0%)
+  rejected -> rejected: 4500 (45.0%)
+
+VERDICT FLIP: joint success rises while correctness falls -- a single merged score would report a win where the paired audit shows a correctness regression.

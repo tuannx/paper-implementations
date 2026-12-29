@@ -1,0 +1,205 @@
+;; paca_audit.aln -- Paired Acceptance-Correctness Audit (PACA) harness.
+;;
+;; Unofficial implementation of the audit proposed in:
+;;   "Beyond Benchmark Scores: A Paired Audit of Acceptance and Correctness
+;;    After Fine-Tuning Small Language Models" (arXiv:2612.45380).
+;;
+;; The paper's recommendation: "report acceptance, correctness, and paired
+;; transitions together." This harness does exactly that for paired
+;; before/after evaluation records: it never collapses acceptance and
+;; correctness into a single score.
+;;
+;; Usage:
+;;   alien-run paca_audit.aln <records.csv>
+;;
+;; Input CSV (header row required):
+;;   id,before_accepted,before_correct,after_accepted,after_correct
+;; Flags are 1/0 (true/false also accepted). One row per evaluated item,
+;; pairing the same item's response before and after the change under audit
+;; (e.g. SFT). See data/ for synthetic examples and FORMAT docs in README.md.
+;;
+;; Pure core Alien: no lib/ imports, so it runs under a stock alien-run.
+
+;; ---------------------------------------------------------------- helpers
+
+(def char-at (s i) (sub s i (+ i 1)))
+
+(def ws-char? (c)
+  (or (equal c " ")
+      (or (equal c "\t")
+          (or (equal c "\r") (equal c "\n")))))
+
+(def ltrim-idx (s i n)
+  (if (< i n)
+      (if (ws-char? (char-at s i))
+          (ltrim-idx s (+ i 1) n)
+          i)
+      i))
+
+(def rtrim-idx (s j lo)
+  (if (> j lo)
+      (if (ws-char? (char-at s (- j 1)))
+          (rtrim-idx s (- j 1) lo)
+          j)
+      j))
+
+(def trim (s)
+  (let ((n (len s)))
+    (let ((lo (ltrim-idx s 0 n)))
+      (sub s lo (rtrim-idx s n lo)))))
+
+;; Split a string on a single-char separator; returns list of raw fields.
+(def split-on-from (s sep start i n acc)
+  (if (>= i n)
+      (reverse (cons (sub s start i) acc))
+      (if (equal (char-at s i) sep)
+          (split-on-from s sep (+ i 1) (+ i 1) n (cons (sub s start i) acc))
+          (split-on-from s sep start (+ i 1) n acc))))
+
+(def split-on (s sep) (split-on-from s sep 0 0 (len s) nil))
+
+(def split-lines (s) (split-on s "\n"))
+(def split-fields (line) (split-on line ","))
+
+(def nth-item (xs k)
+  (if (= k 0)
+      (car xs)
+      (nth-item (cdr xs) (- k 1))))
+
+(def flag? (s)
+  (let ((t (trim s)))
+    (or (equal t "1") (or (equal t "true") (equal t "TRUE")))))
+
+;; ------------------------------------------------------------- row parsing
+;; A row is the list (ba bc aa ac) of booleans. Lines that do not have
+;; exactly 5 fields, or whose first field is the header name "id", are
+;; skipped (parse-line returns nil for them).
+
+(def parse-line (line)
+  (let ((fields (split-fields line)))
+    (if (= (count-list fields) 5)
+        (if (equal (trim (car fields)) "id")
+            nil
+            (list (flag? (nth-item fields 1))
+                  (flag? (nth-item fields 2))
+                  (flag? (nth-item fields 3))
+                  (flag? (nth-item fields 4))))
+        nil)))
+
+(def count-list (xs)
+  (if (null xs) 0 (+ 1 (count-list (cdr xs)))))
+
+(def parse-lines (lines acc)
+  (if (null lines)
+      (reverse acc)
+      (let ((row (parse-line (car lines))))
+        (if (null row)
+            (parse-lines (cdr lines) acc)
+            (parse-lines (cdr lines) (cons row acc))))))
+
+;; -------------------------------------------------------------- accessors
+
+(def ba (row) (car row))
+(def bc (row) (car (cdr row)))
+(def aa (row) (car (cdr (cdr row))))
+(def ac (row) (car (cdr (cdr (cdr row)))))
+
+(def count-if (rows pred)
+  (if (null rows)
+      0
+      (if (pred (car rows))
+          (+ 1 (count-if (cdr rows) pred))
+          (count-if (cdr rows) pred))))
+
+;; --------------------------------------------------------------- reporting
+
+(def round2 (x)
+  (if (not (f64< x 0.0))
+      (/ (f64-floor (+ (* x 100.0) 0.5)) 100.0)
+      (- 0.0 (/ (f64-floor (+ (* (- 0.0 x) 100.0) 0.5)) 100.0))))
+
+(def pct (count n)
+  (if (= n 0)
+      0.0
+      (/ (* (f64 count) 100.0) (f64 n))))
+
+(def show-pct (x) (f64->str (round2 x)))
+
+(def show-delta (x)
+  (if (not (f64< x 0.0))
+      (cat "+" (f64->str (round2 x)))
+      (f64->str (round2 x))))
+
+(def report-layer (label before-count after-count n) -> i64 !io
+  (let ((b (pct before-count n))
+        (a (pct after-count n)))
+    (print (cat "  " label ": "
+                (show-pct b) "% -> " (show-pct a)
+                "%  (delta " (show-delta (- a b)) " pp, "
+                (format-sexp before-count) " -> " (format-sexp after-count)
+                " of " (format-sexp n) ")"))
+    0))
+
+(def report-transition (label count n) -> i64 !io
+  (print (cat "  " label ": " (format-sexp count)
+              " (" (show-pct (pct count n)) "%)"))
+  0)
+
+(def audit (rows) -> i64 !io
+  (let ((n (count-list rows)))
+    (print (cat "PACA paired audit -- " (format-sexp n) " paired records"))
+    (print "")
+    (print "Layer 1-3 rates (paper recommendation: report separately, never merged):")
+    (report-layer "acceptance       "
+                  (count-if rows (lambda (r) (ba r)))
+                  (count-if rows (lambda (r) (aa r))) n)
+    (report-layer "correctness      "
+                  (count-if rows (lambda (r) (bc r)))
+                  (count-if rows (lambda (r) (ac r))) n)
+    (report-layer "joint success    "
+                  (count-if rows (lambda (r) (and (ba r) (bc r))))
+                  (count-if rows (lambda (r) (and (aa r) (ac r)))) n)
+    (report-layer "accepted errors  "
+                  (count-if rows (lambda (r) (and (ba r) (not (bc r)))))
+                  (count-if rows (lambda (r) (and (aa r) (not (ac r))))) n)
+    (print "")
+    (print "Paired transitions -- correctness:")
+    (report-transition "correct   -> correct  "
+                       (count-if rows (lambda (r) (and (bc r) (ac r)))) n)
+    (report-transition "correct   -> incorrect"
+                       (count-if rows (lambda (r) (and (bc r) (not (ac r))))) n)
+    (report-transition "incorrect -> correct  "
+                       (count-if rows (lambda (r) (and (not (bc r)) (ac r)))) n)
+    (report-transition "incorrect -> incorrect"
+                       (count-if rows (lambda (r) (and (not (bc r)) (not (ac r))))) n)
+    (print "")
+    (print "Paired transitions -- acceptance:")
+    (report-transition "accepted -> accepted"
+                      (count-if rows (lambda (r) (and (ba r) (aa r)))) n)
+    (report-transition "accepted -> rejected"
+                      (count-if rows (lambda (r) (and (ba r) (not (aa r))))) n)
+    (report-transition "rejected -> accepted"
+                      (count-if rows (lambda (r) (and (not (ba r)) (aa r)))) n)
+    (report-transition "rejected -> rejected"
+                      (count-if rows (lambda (r) (and (not (ba r)) (not (aa r))))) n)
+    (print "")
+    (let ((joint-delta (- (pct (count-if rows (lambda (r) (and (aa r) (ac r)))) n)
+                          (pct (count-if rows (lambda (r) (and (ba r) (bc r)))) n)))
+          (corr-delta (- (pct (count-if rows (lambda (r) (ac r))) n)
+                         (pct (count-if rows (lambda (r) (bc r))) n)))
+          (acc-delta (- (pct (count-if rows (lambda (r) (aa r))) n)
+                        (pct (count-if rows (lambda (r) (ba r))) n))))
+      (if (and (f64> joint-delta 0.0) (f64< corr-delta 0.0))
+          (print "VERDICT FLIP: joint success rises while correctness falls -- a single merged score would report a win where the paired audit shows a correctness regression.")
+          (if (and (f64> acc-delta 0.0) (f64< corr-delta 0.0))
+              (print "WARNING: acceptance rises while correctness falls -- the gain is acceptance, not accuracy.")
+              (print "No verdict flip: headline and correctness move in compatible directions.")))
+      0)))
+
+;; ------------------------------------------------------------------- main
+
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+        (let ((u (print "usage: alien-run paca_audit.aln <records.csv>"))) 2)
+        (let ((done (audit (parse-lines (split-lines (read-file (car args))) nil)))) 0))))
