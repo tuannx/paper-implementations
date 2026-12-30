@@ -24,6 +24,7 @@ output checks against the paper's published numbers.
 | Paper | Open problem | Implementation |
 |---|---|---|
 | [arXiv:2612.45380](https://arxiv.org/abs/2612.45380) — *Beyond Benchmark Scores: A Paired Audit of Acceptance and Correctness After Fine-Tuning Small Language Models* (Tshering et al.) | Benchmarks conflate acceptance with correctness after SFT; the paper recommends reporting acceptance, correctness, and paired transitions together but ships no tooling | [`papers/2612.45380-paca-audit/`](papers/2612.45380-paca-audit/) — PACA audit harness in Alien; reproduces the paper's published deltas (+38.37 / +7.84 / +23.17 pp pooled; +9.11 / −10.89 pp on GSM8K/Gemma) |
+| [arXiv:2612.45373](https://arxiv.org/abs/2612.45373) — *Trading Off Autonomy and Learning with Adaptive LLM Cascades* (Hua & Artzi) | Cascade router's teacher-call rate collapses when a hard task type arrives under the same surface context as an old easy one; the authors propose a minimum exploration rate as future work | [`papers/2612.45373-cascade-router-sim/`](papers/2612.45373-cascade-router-sim/) — deterministic Alien simulation: vanilla greedy router never detects the hard type (phase B success 19.6%); a 10% exploration floor detects it in 5–34 steps and recovers success to 86.93% |
 
 ## License
 

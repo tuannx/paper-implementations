@@ -1,0 +1,187 @@
+;; cascade_sim.aln -- Non-stationary LLM cascade router simulation.
+;;
+;; Unofficial implementation addressing the open problem left by:
+;;   "Trading Off Autonomy and Learning with Adaptive LLM Cascades"
+;;   (arXiv:2612.45373, Hua & Artzi).
+;;
+;; The paper's cascade router learns online while the student distills from
+;; the teacher, making the system non-stationary. In their appendix the
+;; authors report an occasional drop in teacher calls on a Hard-Easy-Hard
+;; stream: the context vector is sensitive to surface style, so a new hard
+;; task type that *looks like* an old easy one gets under-routed to the
+;; teacher. Their stated future work: "a minimum exploration rate maintained
+;; throughout the stream, would address this. We leave this to future work."
+;;
+;; This simulation implements exactly that comparison at toy scale:
+;;   * one surface-context bucket shared by an easy task type and a later
+;;     hard task type (the router cannot tell them apart by context),
+;;   * the router tracks the teacher's observed gain (teacher correct minus
+;;     student correct) over a sliding window of the last 12 teacher calls,
+;;     and routes greedily to the teacher when the windowed gain estimate
+;;     exceeds the teacher cost threshold (0.30),
+;;   * policy VANILLA: exploration only during a 20-step warmup, then pure
+;;     greedy (eps = 0),
+;;   * policy FLOOR:   same, plus a minimum exploration rate eps = 0.10
+;;     maintained throughout the stream (the authors' proposed fix).
+;;
+;; Stream (450 steps, deterministic LCG, seeds 1..5 aggregated):
+;;   steps   0-149  phase A "easy-old": student p=0.90, teacher p=0.97
+;;   steps 150-299  phase B "hard-new, same surface": student p=0.20,
+;;                  teacher p=0.95  (true gain jumps 0.07 -> 0.75)
+;;   steps 300-449  phase C "easy-old again": as phase A
+;;
+;; Pure core Alien: no lib/ imports, so it runs under a stock alien-run.
+;; Usage: alien-run cascade_sim.aln
+
+;; ------------------------------------------------------------- RNG (LCG)
+;; glibc-style LCG, fully deterministic per seed. Probe-verified:
+;; (lcg 42) = 1250496027.
+
+(def lcg (s) (mod (+ (* 1103515245 s) 12345) 2147483648))
+
+(def uniform (s) (/ (f64 s) 2147483648.0))
+
+(def bern (u p) (if (f64< u p) 1 0))
+
+;; ------------------------------------------------------- stream schedule
+
+(def p-student (t)
+  (if (< t 150) 0.90 (if (< t 300) 0.20 0.90)))
+
+(def p-teacher (t)
+  (if (< t 150) 0.97 (if (< t 300) 0.95 0.97)))
+
+(def phase-of (t)
+  (if (< t 150) 0 (if (< t 300) 1 2)))
+
+;; --------------------------------------------------------- gain window
+;; Window = list of observed gains (each -1, 0 or 1), newest first,
+;; truncated to 30 entries. The router only observes a gain on steps where
+;; it actually calls the teacher (bandit feedback).
+
+(def push-window (w g)
+  (truncate (cons g w) 12))
+
+(def truncate (xs n)
+  (if (or (null xs) (= n 0))
+      nil
+      (cons (car xs) (truncate (cdr xs) (- n 1)))))
+
+(def sum-list (xs)
+  (if (null xs) 0 (+ (car xs) (sum-list (cdr xs)))))
+
+(def count-list (xs)
+  (if (null xs) 0 (+ 1 (count-list (cdr xs)))))
+
+(def window-mean (w)
+  (if (null w)
+      0.0
+      (/ (f64 (sum-list w)) (f64 (count-list w)))))
+
+;; ------------------------------------------------------------- counters
+;; Counters list layout (ints):
+;;   (callsA succA callsB succB callsC succC detectB)
+;; detectB = steps into phase B when the windowed gain estimate first
+;; exceeded the cost threshold (i.e. the router "noticed" the hard type),
+;; or -1 if it never did during phase B.
+
+(def bump (cs idx delta)
+  (if (= idx 0)
+      (cons (+ (car cs) delta) (cdr cs))
+      (cons (car cs) (bump (cdr cs) (- idx 1) delta))))
+
+(def get-idx (cs idx)
+  (if (= idx 0) (car cs) (get-idx (cdr cs) (- idx 1))))
+
+;; ------------------------------------------------------------ simulation
+;; One run: steps t = 0..449. eps = exploration floor (0.0 vanilla,
+;; 0.10 floor). Warmup: the first 20 steps always call the teacher.
+
+(def sim (t end rng w eps cs)
+  (if (>= t end)
+      cs
+      (let* ((s1 (lcg rng))
+             (s2 (lcg s1))
+             (s3 (lcg s2))
+             (u1 (uniform s1))
+             (student-ok (bern (uniform s2) (p-student t)))
+             (teacher-ok (bern (uniform s3) (p-teacher t)))
+             (explore (or (< t 20) (f64< u1 eps)))
+             (greedy (f64> (window-mean w) 0.30))
+             (call (or explore greedy))
+             (success (if call teacher-ok student-ok))
+             (w2 (if call (push-window w (- teacher-ok student-ok)) w))
+             (ph (phase-of t))
+             (cs1 (bump cs (* ph 2) (if call 1 0)))
+             (cs2 (bump cs1 (+ (* ph 2) 1) success))
+             (det (get-idx cs2 6))
+             (cs3 (if (and (= ph 1) (= det -1)
+                           (f64> (window-mean w2) 0.30))
+                      (bump cs2 6 (+ (- t 150) 1))
+                      cs2)))
+        (sim (+ t 1) end s3 w2 eps cs3))))
+
+(def run-seed (seed eps)
+  (sim 0 450 seed nil eps (list 0 0 0 0 0 0 -1)))
+
+;; -------------------------------------------------------------- reporting
+
+(def round2 (x)
+  (if (not (f64< x 0.0))
+      (/ (f64-floor (+ (* x 100.0) 0.5)) 100.0)
+      (- 0.0 (/ (f64-floor (+ (* (- 0.0 x) 100.0) 0.5)) 100.0))))
+
+(def pct (count n)
+  (if (= n 0)
+      0.0
+      (/ (* (f64 count) 100.0) (f64 n))))
+
+(def show-pct (x) (f64->str (round2 x)))
+
+(def report-phase (label calls succ steps) -> i64 !io
+  (print (cat "  " label
+              ": teacher-call rate " (show-pct (pct calls steps))
+              "%, system success " (show-pct (pct succ steps)) "%"))
+  0)
+
+(def report-policy (name eps) -> i64 !io
+  (let ((r1 (run-seed 1 eps))
+        (r2 (run-seed 2 eps))
+        (r3 (run-seed 3 eps))
+        (r4 (run-seed 4 eps))
+        (r5 (run-seed 5 eps)))
+    (let ((runs (list r1 r2 r3 r4 r5)))
+      (print (cat "Policy " name " (eps floor = " (f64->str eps) ", 5 seeds x 450 steps)"))
+      (report-phase "phase A easy-old      "
+                    (sum-idx runs 0) (sum-idx runs 1) 750)
+      (report-phase "phase B hard-new      "
+                    (sum-idx runs 2) (sum-idx runs 3) 750)
+      (report-phase "phase C easy-old again"
+                    (sum-idx runs 4) (sum-idx runs 5) 750)
+      (print (cat "  phase B detection steps per seed (steps into phase B until gain estimate > 0.30; -1 = never): "
+                  (format-sexp (get-idx r1 6)) ", "
+                  (format-sexp (get-idx r2 6)) ", "
+                  (format-sexp (get-idx r3 6)) ", "
+                  (format-sexp (get-idx r4 6)) ", "
+                  (format-sexp (get-idx r5 6))))
+      0)))
+
+(def sum-idx (runs idx)
+  (if (null runs)
+      0
+      (+ (get-idx (car runs) idx) (sum-idx (cdr runs) idx))))
+
+(def xa-cli-main () -> i64 !io
+  (print "Adaptive LLM cascade router -- non-stationary stream simulation")
+  (print "Stream: A easy-old (student .90) -> B hard-new same surface (student .20) -> C easy-old; teacher .97/.95/.97; cost threshold 0.30")
+  (print "")
+  (report-policy "VANILLA" 0.0)
+  (print "")
+  (report-policy "FLOOR" 0.1)
+  (print "")
+  (print "Reading: VANILLA stops calling the teacher once phase A teaches it the gain is low;")
+  (print "when the hard type arrives under the same surface context it has no teacher")
+  (print "observations to learn from, so phase B success stays at the student's level.")
+  (print "FLOOR keeps a 10% minimum exploration rate (the paper's proposed future work),")
+  (print "detects the gain jump inside phase B, and re-routes to the teacher.")
+  0)
