@@ -1,0 +1,186 @@
+;; collective_packing.aln -- Greedy spanning-tree packing toy exhibiting
+;; the spanning-tree gap in collective communications design.
+;;
+;; Unofficial implementation addressing the open problems left by:
+;;   "A Theory of Collective Communications"
+;;   (arXiv:2612.45381, Ryan Yang).
+;;
+;; The paper (abstract) states: "we introduce merge-copy graphs on
+;; collective design to reach bandwidth optimality, and show that using
+;; only graph-theoretic spanning trees has systematic gaps." It also
+;; reduces bandwidth-optimal AllGather generation from the prior
+;; O(N^8) to O(N*m^(1+o(1))).
+;;
+;; This toy does NOT implement merge-copy graphs, the paper's proofs, or
+;; its near-linear generation algorithm. It implements the tree-only
+;; side at toy scale so the gap is a measured number, not a slogan:
+;;   * greedy edge-disjoint spanning-tree packing (repeated Kruskal
+;;     scans over unit-capacity edges, in a fixed edge order), and
+;;   * the fractional / counting upper bound total-capacity / (N-1),
+;;     which any spanning-tree packing must respect and which a
+;;     fractional (merge-copy style) design is not integrally bound by.
+;; On sparse graphs (triangle, ring) the integral tree packing falls
+;; strictly below the fractional bound; on K4 and a star it meets it.
+;; That topology-dependent shortfall is the toy-scale shadow of the
+;; paper's "systematic gaps" for tree-only designs.
+;;
+;; A second table exhibits the generation-complexity gap the paper
+;; attacks: prior O(N^8) operation counts vs the O(N*m) scale of the
+;; new bound (m = N(N-1)/2 for a complete graph), computed exactly in
+;; integers for N = 8, 16, 32, 64.
+;;
+;; Pure core Alien: no lib/ imports. Usage: alien-run collective_packing.aln
+
+;; ------------------------------------------------------------ list utils
+
+(def get-idx (xs idx)
+  (if (= idx 0) (car xs) (get-idx (cdr xs) (- idx 1))))
+
+(def set-idx (xs idx v)
+  (if (= idx 0)
+      (cons v (cdr xs))
+      (cons (car xs) (set-idx (cdr xs) (- idx 1) v))))
+
+(def sum-list (xs)
+  (if (null xs) 0 (+ (car xs) (sum-list (cdr xs)))))
+
+(def count-list (xs)
+  (if (null xs) 0 (+ 1 (count-list (cdr xs)))))
+
+;; ------------------------------------------------------------ union-find
+
+(def build-par (i n)
+  (if (>= i n) nil (cons i (build-par (+ i 1) n))))
+
+(def find-root (par x)
+  (let ((p (get-idx par x)))
+    (if (= p x) x (find-root par p))))
+
+;; ------------------------------------------------------- Kruskal packing
+;; One Kruskal scan: walk edges in fixed order, take an edge when it has
+;; remaining capacity and joins two components. Returns (par caps picked).
+
+(def kruskal (idx ecount us vs par caps picked)
+  (if (>= idx ecount)
+      (list par caps picked)
+      (let ((u (get-idx us idx))
+            (v (get-idx vs idx))
+            (cap (get-idx caps idx)))
+        (let ((ru (find-root par u))
+              (rv (find-root par v)))
+          (if (and (> cap 0) (not (= ru rv)))
+              (kruskal (+ idx 1) ecount us vs
+                       (set-idx par ru rv)
+                       (set-idx caps idx (- cap 1))
+                       (+ picked 1))
+              (kruskal (+ idx 1) ecount us vs par caps picked))))))
+
+;; Repeatedly extract spanning trees until a scan cannot complete one.
+
+(def pack-loop (us vs caps n acc)
+  (let ((ecount (count-list us))
+        (par0 (build-par 0 n)))
+    (let ((res (kruskal 0 ecount us vs par0 caps 0)))
+      (let ((picked (get-idx res 2))
+            (caps2 (get-idx res 1)))
+        (if (= picked (- n 1))
+            (pack-loop us vs caps2 n (+ acc 1))
+            acc)))))
+
+;; ------------------------------------------------------------- graphs
+;; Graph ids: 0 = triangle C3, 1 = ring C6, 2 = complete K4, 3 = star S5.
+
+(def graph-n (id)
+  (if (= id 0) 3 (if (= id 1) 6 (if (= id 2) 4 5))))
+
+(def graph-us (id)
+  (if (= id 0) (list 0 1 2)
+      (if (= id 1) (list 0 1 2 3 4 5)
+          (if (= id 2) (list 0 1 2 0 0 1)
+              (list 0 0 0 0)))))
+
+(def graph-vs (id)
+  (if (= id 0) (list 1 2 0)
+      (if (= id 1) (list 1 2 3 4 5 0)
+          (if (= id 2) (list 1 2 3 3 2 3)
+              (list 1 2 3 4)))))
+
+(def graph-caps (id)
+  (if (= id 0) (list 1 1 1)
+      (if (= id 1) (list 1 1 1 1 1 1)
+          (if (= id 2) (list 1 1 1 1 1 1)
+              (list 1 1 1 1)))))
+
+(def graph-name (id)
+  (if (= id 0) "triangle C3"
+      (if (= id 1) "ring C6"
+          (if (= id 2) "complete K4" "star S5"))))
+
+;; -------------------------------------------------------------- reporting
+
+(def round2 (x)
+  (if (not (f64< x 0.0))
+      (/ (f64-floor (+ (* x 100.0) 0.5)) 100.0)
+      (- 0.0 (/ (f64-floor (+ (* (- 0.0 x) 100.0) 0.5)) 100.0))))
+
+(def show2 (x) (f64->str (round2 x)))
+
+(def report-graph (id) -> i64 !io
+  (let ((n (graph-n id))
+        (us (graph-us id))
+        (vs (graph-vs id))
+        (caps (graph-caps id)))
+    (let ((packing (pack-loop us vs caps n 0))
+          (total (sum-list caps)))
+      (let ((frac (/ (f64 total) (f64 (- n 1)))))
+        (let ((gap-pct (* (/ (- frac (f64 packing)) frac) 100.0)))
+          (print (cat "  " (graph-name id)
+                      ": N=" (format-sexp n)
+                      ", edges=" (format-sexp (count-list us))
+                      ", tree-packing=" (format-sexp packing)
+                      ", fractional bound=" (show2 frac)
+                      ", gap=" (show2 gap-pct) "%"))
+          0)))))
+
+;; ------------------------------------------------- complexity exhibition
+;; Prior generation: O(N^8). Paper's new scale: O(N*m^(1+o(1))); the toy
+;; prints the O(N*m) backbone (complete graph m = N(N-1)/2) and the
+;; exact integer ratio old/new.
+
+(def pow8 (n)
+  (* n (* n (* n (* n (* n (* n (* n n))))))))
+
+(def report-complexity (n) -> i64 !io
+  (let ((old (pow8 n))
+        (m (/ (* n (- n 1)) 2)))
+    (let ((new (* n m)))
+      (print (cat "  N=" (format-sexp n)
+                  ": prior O(N^8) ops=" (format-sexp old)
+                  ", new O(N*m) ops=" (format-sexp new)
+                  ", ratio=" (format-sexp (/ old new)) "x"))
+      0)))
+
+(def xa-cli-main () -> i64 !io
+  (print "Collective communications -- spanning-tree packing gap (toy)")
+  (print "Tree-only packing vs fractional bound total-capacity/(N-1):")
+  (report-graph 0)
+  (report-graph 1)
+  (report-graph 2)
+  (report-graph 3)
+  (print "")
+  (print "Generation complexity: prior O(N^8) vs paper's O(N*m^(1+o(1))) scale:")
+  (report-complexity 8)
+  (report-complexity 16)
+  (report-complexity 32)
+  (report-complexity 64)
+  (print "")
+  (print "Reading: on the triangle and the ring, integral spanning-tree packing")
+  (print "falls strictly below the fractional bound (gaps 33.33% and 16.67%);")
+  (print "on K4 and the star it meets the bound. Tree-only designs therefore")
+  (print "lose bandwidth on some topologies but not others -- the toy-scale")
+  (print "shadow of the paper's result that spanning trees alone have")
+  (print "systematic gaps and merge-copy graphs are needed for optimality.")
+  (print "The complexity ratio grows from 74898x at N=8 to 2181570690x at N=64;")
+  (print "the paper reports 2800x+ practical speedup at N=256 GPUs for its")
+  (print "full algorithm, which this toy does not implement.")
+  0)
