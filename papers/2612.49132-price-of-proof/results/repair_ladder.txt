@@ -1,0 +1,10 @@
+Price-of-Proof audit -- 25 attempts in 1 group(s)
+GROUP modelD-repair (list rate 120 micro/ktok, 25 attempts, total $1.6)
+  naive acceptance:   7/25 = 28.0%  (cost per naive-accepted function: $0.23)
+  audited acceptance: 7/25 = 28.0%  (cost per audited-accepted function: $0.23)
+  spec-integrity: no dropped-theorem successes.
+REPAIR LADDER (marginal, per round):
+  round 1: marginal audited acceptances 4, marginal cost $0.4, marginal cost per accepted $0.1, acceptances per dollar 10.0
+  round 2: marginal audited acceptances 1, marginal cost $0.4, marginal cost per accepted $0.4, acceptances per dollar 2.5
+  round 3: marginal audited acceptances 0, marginal cost $0.3, marginal cost per accepted n/a, acceptances per dollar 0.0
+LADDER VERDICT: first repair round buys more acceptance per dollar than all deeper rounds combined -- cheap top rung (paper finding reproduced).

@@ -1,0 +1,9 @@
+Price-of-Proof audit -- 12 attempts in 2 group(s)
+GROUP modelC-lean-nl (list rate 100 micro/ktok, 6 attempts, total $1.8)
+  naive acceptance:   3/6 = 50.0%  (cost per naive-accepted function: $0.6)
+  audited acceptance: 0/6 = 0.0%  (cost per audited-accepted function: n/a)
+  SPEC-INTEGRITY: 3 accepted result(s) silently dropped the required theorem/spec -- naive acceptance hides them, the audit does not.
+GROUP modelC-verus-nl (list rate 100 micro/ktok, 6 attempts, total $1.8)
+  naive acceptance:   0/6 = 0.0%  (cost per naive-accepted function: n/a)
+  audited acceptance: 0/6 = 0.0%  (cost per audited-accepted function: n/a)
+  spec-integrity: no dropped-theorem successes.

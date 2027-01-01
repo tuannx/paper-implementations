@@ -1,0 +1,13 @@
+group,rate_micro_per_ktok,round,cost_micro,accepted,spec_intact
+modelC-lean-nl,100,0,300000,1,0
+modelC-lean-nl,100,0,300000,1,0
+modelC-lean-nl,100,0,300000,1,0
+modelC-lean-nl,100,0,300000,0,1
+modelC-lean-nl,100,0,300000,0,1
+modelC-lean-nl,100,0,300000,0,1
+modelC-verus-nl,100,0,300000,0,1
+modelC-verus-nl,100,0,300000,0,1
+modelC-verus-nl,100,0,300000,0,1
+modelC-verus-nl,100,0,300000,0,1
+modelC-verus-nl,100,0,300000,0,1
+modelC-verus-nl,100,0,300000,0,1

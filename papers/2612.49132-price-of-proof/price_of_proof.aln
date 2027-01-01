@@ -1,0 +1,369 @@
+;; price_of_proof.aln -- Cost-per-verifier-accepted-function audit harness.
+;;
+;; Unofficial implementation of the measurement proposed in:
+;;   "The Price of Proof: A Pilot Study of API Cost and Verifier Acceptance
+;;    in LLM Generation of Formally Verified Code" (arXiv:2612.49132).
+;;
+;; The paper's proposal: benchmarks should report COST PER VERIFIER-ACCEPTED
+;; FUNCTION (reasoning tokens included) beside acceptance -- and acceptance
+;; itself should be audited for spec integrity, because acceptance rates
+;; alone miss silently dropped theorems. This harness computes, per group
+;; (one model x regime slice per CSV):
+;;   - naive acceptance rate (verifier said yes)
+;;   - audited acceptance rate (verifier said yes AND the required
+;;     theorem/spec is intact)
+;;   - dropped-theorem successes (accepted but spec NOT intact)
+;;   - total cost, cost per naive-accepted function, cost per
+;;     audited-accepted function (the paper's headline metric)
+;;   - a repair ladder: marginal audited acceptances and marginal cost per
+;;     round, testing the paper's "cheap top rung" finding
+;;   - a rank check: cheapest group by LIST price vs cheapest by DELIVERED
+;;     cost per audited-accepted function (the paper's price-list flip)
+;;
+;; Usage:
+;;   alien-run price_of_proof.aln <attempts.csv>
+;;
+;; Input CSV (header row required):
+;;   group,rate_micro_per_ktok,round,cost_micro,accepted,spec_intact
+;; One row per generation attempt. cost_micro is the billed cost of that
+;; attempt in micro-dollars (1e-6 USD), reasoning tokens included. round is
+;; 0 for the initial attempt, 1.. for verifier-feedback repair rounds.
+;; Flags are 1/0. See data/ for the constructed check datasets.
+;;
+;; Pure core Alien: no lib/ imports, so it runs under a stock alien-run.
+
+;; ---------------------------------------------------------------- helpers
+
+(def char-at (s i) (sub s i (+ i 1)))
+
+(def ws-char? (c)
+  (or (equal c " ")
+      (or (equal c "\t")
+          (or (equal c "\r") (equal c "\n")))))
+
+(def ltrim-idx (s i n)
+  (if (< i n)
+      (if (ws-char? (char-at s i))
+          (ltrim-idx s (+ i 1) n)
+          i)
+      i))
+
+(def rtrim-idx (s j lo)
+  (if (> j lo)
+      (if (ws-char? (char-at s (- j 1)))
+          (rtrim-idx s (- j 1) lo)
+          j)
+      j))
+
+(def trim (s)
+  (let ((n (len s)))
+    (let ((lo (ltrim-idx s 0 n)))
+      (sub s lo (rtrim-idx s n lo)))))
+
+(def split-on-from (s sep start i n acc)
+  (if (>= i n)
+      (reverse (cons (sub s start i) acc))
+      (if (equal (char-at s i) sep)
+          (split-on-from s sep (+ i 1) (+ i 1) n (cons (sub s start i) acc))
+          (split-on-from s sep start (+ i 1) n acc))))
+
+(def split-on (s sep) (split-on-from s sep 0 0 (len s) nil))
+
+(def split-lines (s) (split-on s "\n"))
+(def split-fields (line) (split-on line ","))
+
+(def nth-item (xs k)
+  (if (= k 0)
+      (car xs)
+      (nth-item (cdr xs) (- k 1))))
+
+(def count-list (xs)
+  (if (null xs) 0 (+ 1 (count-list (cdr xs)))))
+
+(def flag? (s)
+  (let ((t (trim s)))
+    (or (equal t "1") (or (equal t "true") (equal t "TRUE")))))
+
+(def digit-val (c)
+  (if (equal c "0") 0
+  (if (equal c "1") 1
+  (if (equal c "2") 2
+  (if (equal c "3") 3
+  (if (equal c "4") 4
+  (if (equal c "5") 5
+  (if (equal c "6") 6
+  (if (equal c "7") 7
+  (if (equal c "8") 8
+  (if (equal c "9") 9 -1)))))))))))
+
+(def parse-i64-from (s i n acc)
+  (if (>= i n)
+      acc
+      (let ((d (digit-val (char-at s i))))
+        (if (< d 0)
+            acc
+            (parse-i64-from s (+ i 1) n (+ (* acc 10) d))))))
+
+(def parse-i64 (s)
+  (let ((t (trim s)))
+    (parse-i64-from t 0 (len t) 0)))
+
+;; ------------------------------------------------------------- row parsing
+;; A row is (group rate round cost accepted intact). Lines without exactly
+;; 6 fields, or whose first field is the header name "group", are skipped.
+
+(def parse-line (line)
+  (let ((fields (split-fields line)))
+    (if (= (count-list fields) 6)
+        (if (equal (trim (car fields)) "group")
+            nil
+            (list (trim (car fields))
+                  (parse-i64 (nth-item fields 1))
+                  (parse-i64 (nth-item fields 2))
+                  (parse-i64 (nth-item fields 3))
+                  (flag? (nth-item fields 4))
+                  (flag? (nth-item fields 5))))
+        nil)))
+
+(def parse-lines (lines acc)
+  (if (null lines)
+      (reverse acc)
+      (let ((row (parse-line (car lines))))
+        (if (null row)
+            (parse-lines (cdr lines) acc)
+            (parse-lines (cdr lines) (cons row acc))))))
+
+;; -------------------------------------------------------------- accessors
+
+(def r-group (row) (car row))
+(def r-rate (row) (car (cdr row)))
+(def r-round (row) (car (cdr (cdr row))))
+(def r-cost (row) (car (cdr (cdr (cdr row)))))
+(def r-acc (row) (car (cdr (cdr (cdr (cdr row))))))
+(def r-intact (row) (car (cdr (cdr (cdr (cdr (cdr row)))))))
+
+(def audited? (row) (and (r-acc row) (r-intact row)))
+(def dropped? (row) (and (r-acc row) (not (r-intact row))))
+
+;; ------------------------------------------------------------ aggregation
+
+(def fold-rows (rows group want-round acc f)
+  ;; acc is (n cost naive audit dropped); want-round < 0 means all rounds.
+  (if (null rows)
+      acc
+      (let ((row (car rows)))
+        (if (and (equal (r-group row) group)
+                 (or (< want-round 0) (= (r-round row) want-round)))
+            (fold-rows (cdr rows) group want-round (f acc row) f)
+            (fold-rows (cdr rows) group want-round acc f)))))
+
+(def step-agg (acc row)
+  (list (+ (nth-item acc 0) 1)
+        (+ (nth-item acc 1) (r-cost row))
+        (+ (nth-item acc 2) (if (r-acc row) 1 0))
+        (+ (nth-item acc 3) (if (audited? row) 1 0))
+        (+ (nth-item acc 4) (if (dropped? row) 1 0))))
+
+(def agg-for (rows group want-round)
+  (fold-rows rows group want-round (list 0 0 0 0 0) step-agg))
+
+(def group-names (rows acc)
+  (if (null rows)
+      (reverse acc)
+      (if (member (r-group (car rows)) acc)
+          (group-names (cdr rows) acc)
+          (group-names (cdr rows) (cons (r-group (car rows)) acc)))))
+
+(def member (x xs)
+  (if (null xs)
+      (= 1 0)
+      (if (equal x (car xs)) (= 1 1) (member x (cdr xs)))))
+
+(def rate-of (rows group)
+  (if (null rows)
+      0
+      (if (equal (r-group (car rows)) group)
+          (r-rate (car rows))
+          (rate-of (cdr rows) group))))
+
+(def max-round (rows m)
+  (if (null rows)
+      m
+      (max-round (cdr rows) (if (> (r-round (car rows)) m) (r-round (car rows)) m))))
+
+;; --------------------------------------------------------------- reporting
+
+(def round2 (x)
+  (if (not (f64< x 0.0))
+      (/ (f64-floor (+ (* x 100.0) 0.5)) 100.0)
+      (- 0.0 (/ (f64-floor (+ (* (- 0.0 x) 100.0) 0.5)) 100.0))))
+
+(def pct (count n)
+  (if (= n 0)
+      0.0
+      (/ (* (f64 count) 100.0) (f64 n))))
+
+(def show (x) (f64->str (round2 x)))
+
+(def dollars (micro) (/ (f64 micro) 1000000.0))
+
+;; cost per accepted function in dollars; -1.0 sentinel when none accepted.
+(def cpa (cost count)
+  (if (= count 0)
+      -1.0
+      (/ (dollars cost) (f64 count))))
+
+(def show-cpa (v)
+  (if (f64< v 0.0) "n/a" (cat "$" (show v))))
+
+(def report-group (rows group) -> i64 !io
+  (let ((agg (agg-for rows group -1)))
+    (let ((n (nth-item agg 0))
+          (cost (nth-item agg 1))
+          (naive (nth-item agg 2))
+          (audit (nth-item agg 3))
+          (dropped (nth-item agg 4)))
+      (print (cat "GROUP " group
+                  " (list rate " (format-sexp (rate-of rows group))
+                  " micro/ktok, " (format-sexp n) " attempts, total $"
+                  (show (dollars cost)) ")"))
+      (print (cat "  naive acceptance:   " (format-sexp naive) "/"
+                  (format-sexp n) " = " (show (pct naive n))
+                  "%  (cost per naive-accepted function: "
+                  (show-cpa (cpa cost naive)) ")"))
+      (print (cat "  audited acceptance: " (format-sexp audit) "/"
+                  (format-sexp n) " = " (show (pct audit n))
+                  "%  (cost per audited-accepted function: "
+                  (show-cpa (cpa cost audit)) ")"))
+      (if (> dropped 0)
+          (print (cat "  SPEC-INTEGRITY: " (format-sexp dropped)
+                      " accepted result(s) silently dropped the required theorem/spec -- naive acceptance hides them, the audit does not."))
+          (print "  spec-integrity: no dropped-theorem successes."))
+      0)))
+
+(def report-groups (rows groups) -> i64 !io
+  (if (null groups)
+      0
+      (let ((x (report-group rows (car groups))))
+        (report-groups rows (cdr groups)))))
+
+;; Repair ladder: rounds >= 1 only. Returns (first-acc first-cost deep-acc
+;; deep-cost) accumulated over the group set as a whole.
+(def ladder-line (rows r) -> i64 !io
+  (let ((agg (agg-for-round rows r)))
+    (let ((cost (nth-item agg 1))
+          (audit (nth-item agg 3)))
+      (print (cat "  round " (format-sexp r)
+                  ": marginal audited acceptances " (format-sexp audit)
+                  ", marginal cost $" (show (dollars cost))
+                  ", marginal cost per accepted "
+                  (show-cpa (cpa cost audit))
+                  ", acceptances per dollar "
+                  (if (= cost 0) "n/a"
+                      (show (/ (f64 audit) (dollars cost))))))
+      0)))
+
+(def agg-for-round (rows r)
+  ;; aggregate over ALL groups for one round
+  (fold-all-round rows r (list 0 0 0 0 0)))
+
+(def fold-all-round (rows r acc)
+  (if (null rows)
+      acc
+      (if (= (r-round (car rows)) r)
+          (fold-all-round (cdr rows) r (step-agg acc (car rows)))
+          (fold-all-round (cdr rows) r acc))))
+
+(def ladder-lines (rows r maxr) -> i64 !io
+  (if (> r maxr)
+      0
+      (let ((x (ladder-line rows r)))
+        (ladder-lines rows (+ r 1) maxr))))
+
+(def report-ladder (rows) -> i64 !io
+  (let ((maxr (max-round rows 0)))
+    (if (< maxr 1)
+        0
+        (let ((p (print "REPAIR LADDER (marginal, per round):")))
+          (ladder-lines rows 1 maxr)
+          (let ((first (agg-for-round rows 1))
+                (deep (deep-agg rows 2 maxr (list 0 0 0 0 0))))
+            (let ((fa (nth-item first 3))
+                  (fc (nth-item first 1))
+                  (da (nth-item deep 3))
+                  (dc (nth-item deep 1)))
+              (if (and (> fc 0) (> dc 0))
+                  (if (f64> (/ (f64 fa) (dollars fc)) (/ (f64 da) (dollars dc)))
+                      (print "LADDER VERDICT: first repair round buys more acceptance per dollar than all deeper rounds combined -- cheap top rung (paper finding reproduced).")
+                      (print "LADDER VERDICT: deeper repair rounds buy acceptance at least as efficiently as round 1 -- no cheap top rung in this data."))
+                  (print "LADDER VERDICT: insufficient spend in some rung to compare."))
+              0))))))
+
+(def deep-agg (rows r maxr acc)
+  (if (> r maxr)
+      acc
+      (deep-agg rows (+ r 1) maxr (add-agg acc (agg-for-round rows r)))))
+
+(def add-agg (a b)
+  (list (+ (nth-item a 0) (nth-item b 0))
+        (+ (nth-item a 1) (nth-item b 1))
+        (+ (nth-item a 2) (nth-item b 2))
+        (+ (nth-item a 3) (nth-item b 3))
+        (+ (nth-item a 4) (nth-item b 4))))
+
+;; Rank check: cheapest by list rate vs cheapest by delivered CPA.
+(def cheapest-by-rate (rows groups best)
+  (if (null groups)
+      best
+      (if (or (null best)
+              (< (rate-of rows (car groups)) (rate-of rows best)))
+          (cheapest-by-rate rows (cdr groups) (car groups))
+          (cheapest-by-rate rows (cdr groups) best))))
+
+(def cheapest-by-cpa (rows groups best)
+  (if (null groups)
+      best
+      (let ((v (cpa (nth-item (agg-for rows (car groups) -1) 1)
+                    (nth-item (agg-for rows (car groups) -1) 3))))
+        (if (f64< v 0.0)
+            (cheapest-by-cpa rows (cdr groups) best)
+            (if (or (null best)
+                    (f64< v (cpa (nth-item (agg-for rows best -1) 1)
+                                  (nth-item (agg-for rows best -1) 3))))
+                (cheapest-by-cpa rows (cdr groups) (car groups))
+                (cheapest-by-cpa rows (cdr groups) best))))))
+
+(def all-audited (rows groups)
+  (if (null groups)
+      (= 1 1)
+      (and (> (nth-item (agg-for rows (car groups) -1) 3) 0)
+           (all-audited rows (cdr groups)))))
+
+(def report-rank (rows groups) -> i64 !io
+  (if (or (null (cdr groups)) (not (all-audited rows groups)))
+      0
+      (let ((by-rate (cheapest-by-rate rows groups nil))
+            (by-cpa (cheapest-by-cpa rows groups nil)))
+        (if (equal by-rate by-cpa)
+            (print (cat "RANK: list-price order matches delivered-cost order (cheapest both ways: " by-rate ")."))
+            (print (cat "RANK FLIP: cheapest by list price is " by-rate
+                        ", but cheapest per audited-accepted function is " by-cpa
+                        " -- the posted price list misleads delivered cost (paper finding reproduced).")))
+        0)))
+
+(def audit (rows) -> i64 !io
+  (let ((groups (group-names rows nil)))
+    (print (cat "Price-of-Proof audit -- " (format-sexp (count-list rows))
+                " attempts in " (format-sexp (count-list groups)) " group(s)"))
+    (report-groups rows groups)
+    (report-ladder rows)
+    (report-rank rows groups)
+    0))
+
+;; ------------------------------------------------------------------- main
+
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+        (let ((u (print "usage: alien-run price_of_proof.aln <attempts.csv>"))) 2)
+        (let ((done (audit (parse-lines (split-lines (read-file (car args))) nil)))) 0))))
