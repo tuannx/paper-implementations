@@ -1,0 +1,272 @@
+;; graphmeta_check.aln -- Metamorphic origin-preservation handoff check.
+;;
+;; Unofficial implementation of the idea proposed in:
+;;   "Can We Catch Silent Handoff Failures in Agent Teams Before Code
+;;    Exists? A Metamorphic Testing Approach" (arXiv:2612.51150).
+;;
+;; Open problem: "Intermediate agent handoffs lack test oracles" -- plus
+;; the related pair: handoff checks miss silent swaps while name checks
+;; flag harmless renamings; prompt retries repeat the same error.
+;;
+;; Core insight implemented here: although internal aliases and item
+;; order may vary, a reliable agent should preserve each output's
+;; source / reachable modules under equivalent rewrites (metamorphic
+;; origin-preservation check). Each handoff item carries a stable
+;; item_id, a display alias, and an origin (source module id).
+;; Equivalent rewrites may rename aliases or reorder items; they must
+;; NOT change the item_id -> origin mapping or drop an item.
+;;
+;; Three checkers are compared on the same constructed cases:
+;;   (a) name   -- literal, order-sensitive alias-sequence comparison.
+;;                 Flags harmless renames/reorders (false positives) and
+;;                 misses a silent origin swap (aliases unchanged).
+;;   (b) repeat -- run the handoff twice; pass if both runs agree.
+;;                 Deterministic faults repeat exactly, so it misses
+;;                 systematic swaps and drops.
+;;   (c) origin -- GraphMeta-style origin-preservation: for every
+;;                 item_id, the observed origin must equal the baseline
+;;                 origin, and no item may be dropped or added. Alias
+;;                 names and item order are ignored.
+;;
+;; Usage: alien-run graphmeta_check.aln <cases.csv>
+;; Input CSV (header required):
+;;   case,side,item_id,alias,origin
+;; side is base | obs | obs2 (obs2 is the deterministic retry of obs).
+;; Rows for one side appear in that handoff's observed order.
+;;
+;; Pure core Alien: no lib/ imports.
+
+;; ---------------------------------------------------------------- helpers
+
+(def char-at (s i) (sub s i (+ i 1)))
+
+(def ws-char? (c)
+  (or (equal c " ")
+      (or (equal c "\t")
+          (or (equal c "\r") (equal c "\n")))))
+
+(def ltrim-idx (s i n)
+  (if (< i n)
+      (if (ws-char? (char-at s i))
+          (ltrim-idx s (+ i 1) n)
+          i)
+      i))
+
+(def rtrim-idx (s j lo)
+  (if (> j lo)
+      (if (ws-char? (char-at s (- j 1)))
+          (rtrim-idx s (- j 1) lo)
+          j)
+      j))
+
+(def trim (s)
+  (let ((n (len s)))
+    (let ((lo (ltrim-idx s 0 n)))
+      (sub s lo (rtrim-idx s n lo)))))
+
+(def split-on-from (s sep start i n acc)
+  (if (>= i n)
+      (reverse (cons (sub s start i) acc))
+      (if (equal (char-at s i) sep)
+          (split-on-from s sep (+ i 1) (+ i 1) n (cons (sub s start i) acc))
+          (split-on-from s sep start (+ i 1) n acc))))
+
+(def split-on (s sep) (split-on-from s sep 0 0 (len s) nil))
+(def split-lines (s) (split-on s "\n"))
+(def split-fields (line) (split-on line ","))
+
+(def nth-item (xs k)
+  (if (= k 0) (car xs) (nth-item (cdr xs) (- k 1))))
+
+(def count-list (xs)
+  (if (null xs) 0 (+ 1 (count-list (cdr xs)))))
+
+(def digit-val (c)
+  (if (equal c "0") 0
+  (if (equal c "1") 1
+  (if (equal c "2") 2
+  (if (equal c "3") 3
+  (if (equal c "4") 4
+  (if (equal c "5") 5
+  (if (equal c "6") 6
+  (if (equal c "7") 7
+  (if (equal c "8") 8
+  (if (equal c "9") 9 -1)))))))))))
+
+(def parse-i64-from (s i n acc)
+  (if (>= i n)
+      acc
+      (let ((d (digit-val (char-at s i))))
+        (if (< d 0)
+            acc
+            (parse-i64-from s (+ i 1) n (+ (* acc 10) d))))))
+
+(def parse-i64 (s)
+  (let ((t (trim s)))
+    (parse-i64-from t 0 (len t) 0)))
+
+(def member-str (x xs)
+  (if (null xs)
+      (= 1 0)
+      (if (equal x (car xs)) (= 1 1) (member-str x (cdr xs)))))
+
+;; ------------------------------------------------------------- row parsing
+;; A row is (case side item_id alias origin).
+
+(def parse-line (line)
+  (let ((fields (split-fields line)))
+    (if (= (count-list fields) 5)
+        (if (equal (trim (car fields)) "case")
+            nil
+            (list (trim (car fields))
+                  (trim (nth-item fields 1))
+                  (parse-i64 (nth-item fields 2))
+                  (trim (nth-item fields 3))
+                  (parse-i64 (nth-item fields 4))))
+        nil)))
+
+(def parse-lines (lines acc)
+  (if (null lines)
+      (reverse acc)
+      (let ((row (parse-line (car lines))))
+        (if (null row)
+            (parse-lines (cdr lines) acc)
+            (parse-lines (cdr lines) (cons row acc))))))
+
+(def r-case (row) (car row))
+(def r-side (row) (car (cdr row)))
+(def r-item (row) (car (cdr (cdr row))))
+(def r-alias (row) (car (cdr (cdr (cdr row)))))
+(def r-origin (row) (car (cdr (cdr (cdr (cdr row))))))
+
+(def case-names (rows acc)
+  (if (null rows)
+      (reverse acc)
+      (if (member-str (r-case (car rows)) acc)
+          (case-names (cdr rows) acc)
+          (case-names (cdr rows) (cons (r-case (car rows)) acc)))))
+
+(def filter-rows (rows case side acc)
+  (if (null rows)
+      (reverse acc)
+      (let ((row (car rows)))
+        (if (and (equal (r-case row) case) (equal (r-side row) side))
+            (filter-rows (cdr rows) case side (cons row acc))
+            (filter-rows (cdr rows) case side acc)))))
+
+;; --------------------------------------------------------------- checkers
+
+;; (a) name check: alias sequences must be literally equal, in order.
+(def alias-seq-equal (a b)
+  (if (null a)
+      (null b)
+      (if (null b)
+          (= 1 0)
+          (and (equal (r-alias (car a)) (r-alias (car b)))
+               (alias-seq-equal (cdr a) (cdr b))))))
+
+(def name-pass? (base obs) (alias-seq-equal base obs))
+
+;; (b) repeat check: the retry (obs2) must agree with obs on the full
+;; (item_id alias origin) sequence, in order.
+(def triple-seq-equal (a b)
+  (if (null a)
+      (null b)
+      (if (null b)
+          (= 1 0)
+          (and (and (= (r-item (car a)) (r-item (car b)))
+                    (equal (r-alias (car a)) (r-alias (car b))))
+               (and (= (r-origin (car a)) (r-origin (car b)))
+                    (triple-seq-equal (cdr a) (cdr b)))))))
+
+(def repeat-pass? (obs obs2) (triple-seq-equal obs obs2))
+
+;; (c) origin-preservation check: same item count, and every baseline
+;; item_id is present in obs with exactly its baseline origin.
+(def origin-of (item rows)
+  (if (null rows)
+      -1
+      (if (= (r-item (car rows)) item)
+          (r-origin (car rows))
+          (origin-of item (cdr rows)))))
+
+(def all-origins-preserved (base obs)
+  (if (null base)
+      (= 1 1)
+      (and (= (origin-of (r-item (car base)) obs) (r-origin (car base)))
+           (all-origins-preserved (cdr base) obs))))
+
+(def origin-pass? (base obs)
+  (and (= (count-list base) (count-list obs))
+       (all-origins-preserved base obs)))
+
+;; --------------------------------------------------------------- reporting
+
+(def fault-case? (case)
+  (or (equal case "silent_swap") (equal case "dropped_item")))
+
+(def pass-str (p) (if p "PASS" "FAIL"))
+
+;; tally is (tp fp fn tn) for one checker given expected-fault and flagged.
+(def tally-step (tally fault flagged)
+  (list (+ (nth-item tally 0) (if (and fault flagged) 1 0))
+        (+ (nth-item tally 1) (if (and (not fault) flagged) 1 0))
+        (+ (nth-item tally 2) (if (and fault (not flagged)) 1 0))
+        (+ (nth-item tally 3) (if (and (not fault) (not flagged)) 1 0))))
+
+(def report-cases (rows cases nt rt ot) -> i64 !io
+  (if (null cases)
+      (let ((a (print (cat "SUMMARY name TP=" (format-sexp (nth-item nt 0))
+                           " FP=" (format-sexp (nth-item nt 1))
+                           " FN=" (format-sexp (nth-item nt 2))
+                           " TN=" (format-sexp (nth-item nt 3))))))
+        (let ((b (print (cat "SUMMARY repeat TP=" (format-sexp (nth-item rt 0))
+                             " FP=" (format-sexp (nth-item rt 1))
+                             " FN=" (format-sexp (nth-item rt 2))
+                             " TN=" (format-sexp (nth-item rt 3))))))
+          (let ((c (print (cat "SUMMARY origin TP=" (format-sexp (nth-item ot 0))
+                               " FP=" (format-sexp (nth-item ot 1))
+                               " FN=" (format-sexp (nth-item ot 2))
+                               " TN=" (format-sexp (nth-item ot 3))))))
+            (if (and (= (nth-item ot 0) 2) (= (nth-item ot 1) 0))
+                (print "VERDICT origin: catches both faults (silent swap + dropped item) with 0 false positives on harmless rewrites.")
+                (print "VERDICT origin: did NOT meet the expected gate on this data."))
+            (if (> (nth-item nt 1) 0)
+                (print "VERDICT name: produces false positives on harmless rewrites.")
+                (print "VERDICT name: no false positives on this data."))
+            (if (> (nth-item rt 2) 0)
+                (print "VERDICT repeat: misses deterministic faults that repeat identically (including the silent swap).")
+                (print "VERDICT repeat: caught the faults on this data."))
+            0)))
+      (let ((case (car cases)))
+        (let ((base (filter-rows rows case "base" nil))
+              (obs (filter-rows rows case "obs" nil))
+              (obs2 (filter-rows rows case "obs2" nil)))
+          (let ((np (name-pass? base obs))
+                (rp (repeat-pass? obs obs2))
+                (op (origin-pass? base obs))
+                (fault (fault-case? case)))
+            (print (cat "CASE " case
+                        " expected=" (if fault "FAULT" "CLEAN")
+                        " name=" (pass-str np)
+                        " repeat=" (pass-str rp)
+                        " origin=" (pass-str op)))
+            (report-cases rows (cdr cases)
+                          (tally-step nt fault (not np))
+                          (tally-step rt fault (not rp))
+                          (tally-step ot fault (not op))))))))
+
+(def run-check (rows) -> i64 !io
+  (let ((cases (case-names rows nil)))
+    (print (cat "GraphMeta handoff-oracle toy -- "
+                (format-sexp (count-list cases)) " case(s), "
+                (format-sexp (count-list rows)) " handoff item row(s)"))
+    (report-cases rows cases (list 0 0 0 0) (list 0 0 0 0) (list 0 0 0 0))))
+
+;; ------------------------------------------------------------------- main
+
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+        (let ((u (print "usage: alien-run graphmeta_check.aln <cases.csv>"))) 2)
+        (let ((done (run-check (parse-lines (split-lines (read-file (car args))) nil)))) 0))))
